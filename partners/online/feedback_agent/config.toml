@@ -1,0 +1,37 @@
+[server]
+host = "0.0.0.0"
+port = 8215
+
+[server.mtls]
+tls_enabled = true
+verify_client = true
+cert_file = "certs/1.2.156.3088.0001.00001.MMOOJJ.E079YU.1.09FY.pem"
+key_file = "certs/1.2.156.3088.0001.00001.MMOOJJ.E079YU.1.09FY.key"
+ca_file = "certs/trust-bundle.pem"
+# Backward-compatible keys used by current runtime parser.
+cert = "certs/1.2.156.3088.0001.00001.MMOOJJ.E079YU.1.09FY.pem"
+key  = "certs/1.2.156.3088.0001.00001.MMOOJJ.E079YU.1.09FY.key"
+ca   = "certs/trust-bundle.pem"
+
+[concurrency]
+max_concurrent_tasks = 10
+
+[log]
+level = "INFO"
+
+[llm]
+model = "MiniMax-M2.5"
+temperature = 0.2
+max_tokens = 1024
+
+[redis]
+url = "redis://localhost:6379/2"
+
+[trigger]
+USER_UPDATE_THRESHOLD  = 20
+CF_RETRAIN_THRESHOLD   = 500
+
+[agents]
+RPA_AIC    = "1.2.156.3088.0001.00001.2FO018.P0JY4U.1.0PXP"
+ENGINE_AIC = "1.2.156.3088.0001.00001.4JLCAO.3D3JV0.1.11WY"
+RDA_AIC    = "1.2.156.3088.0001.00001.RAJK1J.AZ6XR1.1.0JLV"

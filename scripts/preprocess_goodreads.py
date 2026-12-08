@@ -12,9 +12,11 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Dict, Iterable, List, Tuple
 
+from services.data_paths import get_processed_data_path, get_raw_data_path
+
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-RAW_DIR = PROJECT_ROOT / "data" / "raw" / "goodreads"
-OUT_DIR = PROJECT_ROOT / "data" / "processed" / "goodreads"
+RAW_DIR = get_raw_data_path("goodreads")
+OUT_DIR = get_processed_data_path("goodreads")
 
 
 def _enforce_compliance_in_ci() -> None:
@@ -113,7 +115,7 @@ def _iter_books(books_path: Path, book_genres: Dict[str, List[str]]) -> Iterable
             language_code = _clean_text(str(row.get("language_code") or ""))
 
             record = {
-                "book_id": f"gr_{gid}",
+                "book_id": gid,
                 "title": title,
                 "author": author,
                 "description": "",
@@ -164,7 +166,7 @@ def _split_interactions(
 
             item = {
                 "user_id": f"gr_u_{user_id}",
-                "book_id": f"gr_{book_id}",
+            "book_id": book_id,
                 "rating": rating,
                 "timestamp": None,
                 "review_text": "",

@@ -1,11 +1,13 @@
 """Common utilities for Agents (logging, helpers, LLM calls)."""
 
 from __future__ import annotations
+import asyncio
 import logging
 import os
 import json
 from datetime import datetime, timezone, timedelta
 from typing import Optional, Iterable, Any, Dict, List
+import httpx
 
 try:  # Optional dependency available at runtime in agents
     import openai  # type: ignore
@@ -13,27 +15,81 @@ except Exception:  # pragma: no cover - keep base utils import-safe
     openai = None  # type: ignore
 
 _async_client: Any = None
+_async_client_init_failed = False
+
+
+def _is_rate_limit_error(exc: Exception) -> bool:
+    message = str(exc)
+    lowered = message.lower()
+    return (
+        "429" in message
+        or "rate limit" in lowered
+        or "请求数限制" in message
+    )
+
+
+def _rate_limit_max_retries() -> int:
+    try:
+        return max(0, int(os.getenv("OPENAI_RATE_LIMIT_MAX_RETRIES", "8")))
+    except Exception:
+        return 8
+
+
+def _rate_limit_backoff_seconds() -> float:
+    try:
+        return max(1.0, float(os.getenv("OPENAI_RATE_LIMIT_BACKOFF", "3600")))
+    except Exception:
+        return 3600.0
 
 
 def _get_async_openai_client() -> Any:
     """Lazily create and cache a single AsyncOpenAI client instance."""
-    global _async_client
+    global _async_client, _async_client_init_failed
+    if _async_client_init_failed:
+        return None
     if _async_client is None and openai is not None:
-        api_key = os.getenv("OPENAI_API_KEY") or os.getenv("DASHSCOPE_API_KEY")
-        if not api_key:
+        api_key = os.getenv("OPENAI_API_KEY") or ""
+        base_url = os.getenv("OPENAI_BASE_URL") or ""
+        if not api_key or not base_url:
             return None
-        base_url = os.getenv("OPENAI_BASE_URL")
 
         # DashScope compatible-mode needs an extra proxy header; keep it optional for plain OpenAI.
         default_headers: Optional[Dict[str, str]] = None
         if base_url and "dashscope.aliyuncs.com" in base_url and api_key:
             default_headers = {"X-DashScope-Proxy-Authorization": f"Bearer {api_key}"}
 
-        _async_client = openai.AsyncOpenAI(
-            api_key=api_key,
-            base_url=base_url,
-            default_headers=default_headers,
+        # Avoid inheriting SOCKS proxy env from host shell by default, which can
+        # break client init when optional socks deps are not installed.
+        trust_env = str(os.getenv("OPENAI_TRUST_ENV", "0")).strip().lower() in {"1", "true", "yes", "on"}
+        try:
+            http_timeout = float(os.getenv("OPENAI_HTTP_TIMEOUT", "75"))
+        except Exception:
+            http_timeout = 75.0
+        http_client = httpx.AsyncClient(
+            timeout=httpx.Timeout(http_timeout, connect=min(10.0, http_timeout)),
+            trust_env=trust_env,
         )
+        try:
+            _async_client = openai.AsyncOpenAI(
+                api_key=api_key,
+                base_url=base_url,
+                default_headers=default_headers,
+                http_client=http_client,
+            )
+        except Exception:
+            _async_client_init_failed = True
+            try:
+                import asyncio
+
+                loop = asyncio.get_running_loop()
+                loop.create_task(http_client.aclose())
+            except Exception:
+                pass
+            logging.getLogger("agent.base").warning(
+                "event=openai_client_init_failed trust_env=%s fallback=disable_llm",
+                trust_env,
+            )
+            return None
     return _async_client
 
 # Beijing timezone (UTC+8)
@@ -131,31 +187,115 @@ async def call_openai_chat(
     model: str,
     temperature: float | None = None,
     max_tokens: int | None = None,
+    timeout_s: float | None = None,
+    extra_body: dict | None = None,
 ) -> str:
     """Call OpenAI-compatible chat completion API using the async client.
 
     Uses AsyncOpenAI so that ``await`` truly yields control back to the
     event loop, enabling real parallelism inside ``asyncio.gather()``.
     """
-    if os.getenv("AGENT_DISABLE_LLM", "").strip().lower() in {"1", "true", "yes"}:
-        return ""
-
     client = _get_async_openai_client()
     if client is None:  # pragma: no cover
-        return ""
+        raise RuntimeError(
+            f"OpenAI client is unavailable for model={model!r}. "
+            "Check OPENAI_API_KEY and OPENAI_BASE_URL."
+        )
     kwargs: dict = {"messages": messages, "model": model}
     if temperature is not None:
         kwargs["temperature"] = temperature
     if max_tokens is not None:
         kwargs["max_tokens"] = max_tokens
-    try:
-        chat_completion = await client.chat.completions.create(**kwargs)
-    except TypeError:
-        chat_completion = await client.chat.completions.create(
-            messages=messages,
-            model=model,
+    merged_extra_body: dict | None = {"thinking": {"type": "disabled"}}
+    if extra_body:
+        for key, value in extra_body.items():
+            if key == "thinking" and isinstance(value, dict):
+                merged_extra_body[key] = {**merged_extra_body.get(key, {}), **value}
+            else:
+                merged_extra_body[key] = value
+    kwargs["extra_body"] = merged_extra_body
+    effective_timeout = float(timeout_s if timeout_s is not None else os.getenv("OPENAI_CHAT_TIMEOUT", "30"))
+    timeout_cap_raw = str(os.getenv("OPENAI_CHAT_TIMEOUT_CAP") or "").strip()
+    if timeout_cap_raw:
+        try:
+            effective_timeout = min(effective_timeout, float(timeout_cap_raw))
+        except Exception:
+            pass
+    timeout_errors: tuple[type[BaseException], ...] = (TimeoutError, httpx.TimeoutException)
+    api_timeout_error = getattr(openai, "APITimeoutError", None) if openai is not None else None
+    if isinstance(api_timeout_error, type):
+        timeout_errors = timeout_errors + (api_timeout_error,)
+    rate_limit_retries = _rate_limit_max_retries()
+    rate_limit_backoff = _rate_limit_backoff_seconds()
+    attempt = 0
+    while True:
+        try:
+            chat_completion = await asyncio.wait_for(
+                client.chat.completions.create(**kwargs),
+                timeout=effective_timeout,
+            )
+            break
+        except TypeError:
+            try:
+                chat_completion = await asyncio.wait_for(
+                    client.chat.completions.create(
+                        messages=messages,
+                        model=model,
+                        extra_body=merged_extra_body,
+                    ),
+                    timeout=effective_timeout,
+                )
+                break
+            except timeout_errors as exc:
+                raise RuntimeError(
+                    f"LLM call timed out for model={model!r}: {exc}"
+                ) from exc
+            except Exception as exc:
+                if attempt < rate_limit_retries and _is_rate_limit_error(exc):
+                    logging.getLogger("agent.base").warning(
+                        "event=llm_rate_limit_wait model=%s attempt=%s backoff_s=%.1f error=%s",
+                        model,
+                        attempt + 1,
+                        rate_limit_backoff,
+                        str(exc),
+                    )
+                    attempt += 1
+                    await asyncio.sleep(rate_limit_backoff)
+                    continue
+                raise RuntimeError(
+                    f"LLM call failed for model={model!r}: {exc}"
+                ) from exc
+        except timeout_errors as exc:
+            raise RuntimeError(
+                f"LLM call timed out for model={model!r}: {exc}"
+            ) from exc
+        except Exception as exc:
+            if attempt < rate_limit_retries and _is_rate_limit_error(exc):
+                logging.getLogger("agent.base").warning(
+                    "event=llm_rate_limit_wait model=%s attempt=%s backoff_s=%.1f error=%s",
+                    model,
+                    attempt + 1,
+                    rate_limit_backoff,
+                    str(exc),
+                )
+                attempt += 1
+                await asyncio.sleep(rate_limit_backoff)
+                continue
+            raise RuntimeError(
+                f"LLM call failed for model={model!r}: {exc}"
+            ) from exc
+    if not getattr(chat_completion, "choices", None):
+        raise RuntimeError(
+            f"LLM returned no choices for model={model!r}. response={chat_completion!r}"
         )
-    return getattr(chat_completion.choices[0].message, "content", "") or ""
+    message = chat_completion.choices[0].message
+    content = getattr(message, "content", None)
+    if content is None:
+        raise RuntimeError(
+            f"LLM returned None content for model={model!r}. "
+            f"finish_reason={getattr(chat_completion.choices[0], 'finish_reason', None)!r}"
+        )
+    return str(content)
 
 
 def _normalize_acs_skills(skills: Any) -> List[Dict[str, str]]:

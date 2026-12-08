@@ -1,4 +1,4 @@
-import hashlib
+import asyncio
 import math
 import os
 import json
@@ -7,55 +7,17 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Sequence, Tuple
 
+from services.data_paths import get_processed_data_path
+
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[1]
-_DEFAULT_CF_ITEM_FACTORS_PATH = _PROJECT_ROOT / "data" / "processed" / "cf_item_factors.npy"
-_DEFAULT_CF_BOOK_INDEX_PATH = _PROJECT_ROOT / "data" / "processed" / "cf_book_id_index.json"
+_DEFAULT_CF_ITEM_FACTORS_PATH = get_processed_data_path("cf_item_factors_v2.npy")
+_DEFAULT_CF_BOOK_INDEX_PATH = get_processed_data_path("cf_book_id_index_v2.json")
 _CF_ITEM_VECTORS_CACHE: Dict[str, List[float]] | None = None
 _SENTENCE_MODEL_CACHE: Dict[str, Any] = {}
 _DEFAULT_OFFLINE_EMBED_MODEL = "all-MiniLM-L6-v2"
+_LOCAL_EMBED_MODEL_ENV = "BOOK_CONTENT_EMBED_MODEL_PATH"
 _LOGGER = logging.getLogger("services.model_backends")
-_ZH_CHAR_NGRAM_MODEL = "zh-char-ngram-v1"
-
-
-def hash_embedding(text: str, dim: int = 12) -> List[float]:
-	normalized = (text or "").strip().lower()
-	if not normalized:
-		return [0.0] * max(dim, 4)
-
-	digest = hashlib.sha256(normalized.encode("utf-8")).digest()
-	values: List[float] = []
-	while len(values) < dim:
-		for byte_value in digest:
-			values.append(round(byte_value / 255.0, 6))
-			if len(values) >= dim:
-				break
-		digest = hashlib.sha256(digest).digest()
-	return values
-
-
-def _char_ngram_embedding(text: str, dim: int = 128, ngram: int = 2) -> List[float]:
-	normalized = (text or "").strip().lower()
-	if not normalized:
-		return [0.0] * max(dim, 16)
-
-	buckets = [0.0] * max(dim, 16)
-	gram_size = max(1, int(ngram))
-	if len(normalized) < gram_size:
-		grams = [normalized]
-	else:
-		grams = [normalized[idx : idx + gram_size] for idx in range(len(normalized) - gram_size + 1)]
-
-	for gram in grams:
-		digest = hashlib.md5(gram.encode("utf-8")).digest()
-		bucket = int.from_bytes(digest[:4], "big") % len(buckets)
-		sign = 1.0 if digest[4] % 2 == 0 else -1.0
-		buckets[bucket] += sign
-
-	norm = math.sqrt(sum(value * value for value in buckets))
-	if norm <= 0:
-		return [0.0] * len(buckets)
-	return [round(value / norm, 6) for value in buckets]
 
 
 def _to_float(value: Any, default: float = 0.0) -> float:
@@ -137,6 +99,23 @@ def load_cf_item_vectors(force_reload: bool = False) -> Dict[str, List[float]]:
 		return _CF_ITEM_VECTORS_CACHE
 
 
+def _resolve_embedding_model_name(model_name: str) -> str:
+	configured_path = str(os.getenv(_LOCAL_EMBED_MODEL_ENV) or "").strip()
+	if configured_path:
+		local_path = Path(configured_path).expanduser()
+		if local_path.exists():
+			return str(local_path)
+		_LOGGER.info(
+			"event=local_embed_model_missing path=%s fallback=model_name",
+			configured_path,
+		)
+
+	configured_name = str(os.getenv("BOOK_CONTENT_EMBED_MODEL") or "").strip()
+	if configured_name:
+		return configured_name
+	return str(model_name or "").strip() or _DEFAULT_OFFLINE_EMBED_MODEL
+
+
 def _resolve_sentence_transformer(model_name: str):
 	cached = _SENTENCE_MODEL_CACHE.get(model_name)
 	if cached is not None:
@@ -148,12 +127,32 @@ def _resolve_sentence_transformer(model_name: str):
 		_SENTENCE_MODEL_CACHE[model_name] = model
 		return model
 	except Exception as exc:
-		_LOGGER.warning(
-			"event=sentence_transformer_load_failed model=%s fallback=hash-fallback error=%s",
-			model_name,
-			exc,
+		raise RuntimeError(
+			f"Failed to load sentence-transformer model {model_name!r}: {exc}"
 		)
-		return None
+
+
+def warmup_embedding_model(model_name: str | None = None) -> str:
+	"""Load the sentence-transformer model into _SENTENCE_MODEL_CACHE.
+	Safe to call at startup from run_in_executor."""
+	effective = _resolve_embedding_model_name(
+		model_name or _DEFAULT_OFFLINE_EMBED_MODEL
+	)
+	model = _resolve_sentence_transformer(effective)
+	try:
+		model.encode(
+			["warmup"],
+			batch_size=1,
+			normalize_embeddings=True,
+			show_progress_bar=False,
+			convert_to_numpy=True,
+		)
+	except Exception as exc:
+		raise RuntimeError(
+			f"Failed to warm sentence-transformer model {effective!r}: {exc}"
+		) from exc
+	_LOGGER.info("event=embedding_model_warm model=%s", effective)
+	return effective
 
 
 def generate_text_embeddings(
@@ -165,24 +164,17 @@ def generate_text_embeddings(
 	if not text_list:
 		return [], {"backend": "none", "model": None, "vector_dim": 0}
 
-	effective_model = str(model_name or "").strip() or _DEFAULT_OFFLINE_EMBED_MODEL
-	if effective_model == _ZH_CHAR_NGRAM_MODEL:
-		vectors = [_char_ngram_embedding(text, dim=max(64, fallback_dim), ngram=2) for text in text_list]
-		dim = len(vectors[0]) if vectors else 0
-		return vectors, {"backend": "char-ngram", "model": effective_model, "vector_dim": dim}
-
+	effective_model = _resolve_embedding_model_name(model_name)
 	model = _resolve_sentence_transformer(effective_model)
-	if model is not None:
-		vectors = model.encode(text_list, normalize_embeddings=True)
-		vectors_as_list: List[List[float]] = []
-		for row in vectors:
-			vectors_as_list.append([round(_to_float(item), 6) for item in row.tolist()])
-		dim = len(vectors_as_list[0]) if vectors_as_list else 0
-		return vectors_as_list, {"backend": "sentence-transformers", "model": effective_model, "vector_dim": dim}
-
-	fallback_vectors = [hash_embedding(text, dim=max(8, fallback_dim)) for text in text_list]
-	dim = len(fallback_vectors[0]) if fallback_vectors else 0
-	return fallback_vectors, {"backend": "hash-fallback", "model": "sha256", "vector_dim": dim}
+	vectors = model.encode(
+		text_list,
+		batch_size=64,
+		normalize_embeddings=True,
+		show_progress_bar=False,
+		convert_to_numpy=True,
+	)
+	dim = int(vectors.shape[1]) if vectors.ndim == 2 else 0
+	return vectors.tolist(), {"backend": "sentence-transformers", "model": effective_model, "vector_dim": dim}
 
 
 async def _resolve_dashscope_embeddings(
@@ -193,7 +185,12 @@ async def _resolve_dashscope_embeddings(
 ) -> Tuple[List[List[float]], Dict[str, Any]]:
 	try:
 		import openai  # type: ignore
-		client = openai.AsyncOpenAI(api_key=api_key, base_url=base_url)
+		import httpx
+		client = openai.AsyncOpenAI(
+			api_key=api_key,
+			base_url=base_url,
+			http_client=httpx.AsyncClient(timeout=60, trust_env=False),
+		)
 		response = await client.embeddings.create(model=model_name, input=texts)
 		embeddings: List[List[float]] = []
 		for row in response.data or []:
@@ -202,8 +199,10 @@ async def _resolve_dashscope_embeddings(
 				embeddings.append([round(_to_float(item), 6) for item in vector])
 		dim = len(embeddings[0]) if embeddings else 0
 		return embeddings, {"backend": "dashscope", "model": model_name, "vector_dim": dim}
-	except Exception:
-		return [], {"backend": "dashscope", "model": model_name, "vector_dim": 0}
+	except Exception as exc:
+		raise RuntimeError(
+			f"Failed to generate dashscope embeddings with model {model_name!r}: {exc}"
+		) from exc
 
 
 async def generate_text_embeddings_async(
@@ -215,28 +214,20 @@ async def generate_text_embeddings_async(
 	if not text_list:
 		return [], {"backend": "none", "model": None, "vector_dim": 0}
 
+	embed_backend = str(os.getenv("EMBED_BACKEND") or "").strip().lower()
+	if embed_backend == "local":
+		_LOGGER.info("event=embed_backend_forced_local model=%s", model_name)
+		return await asyncio.to_thread(generate_text_embeddings, text_list, model_name, fallback_dim)
+
 	api_key = os.getenv("OPENAI_API_KEY") or ""
 	base_url = os.getenv("OPENAI_BASE_URL") or ""
 	if api_key and base_url:
-		vectors, meta = await _resolve_dashscope_embeddings(text_list, model_name, base_url, api_key)
-		if vectors:
-			return vectors, meta
+		return await _resolve_dashscope_embeddings(text_list, model_name, base_url, api_key)
 
-	effective_model = str(model_name or "").strip()
-	if not (api_key and base_url):
-		remote_like_model = (
-			effective_model.startswith("text-embedding")
-			or effective_model.startswith("qwen")
-		)
-		if remote_like_model:
-			_LOGGER.info(
-				"event=offline_model_switch from_model=%s to_model=%s reason=offline_no_api",
-				effective_model,
-				_DEFAULT_OFFLINE_EMBED_MODEL,
-			)
-			effective_model = _DEFAULT_OFFLINE_EMBED_MODEL
-
-	return generate_text_embeddings(text_list, model_name=effective_model, fallback_dim=fallback_dim)
+	raise RuntimeError(
+		"Embedding backend is not configured for remote generation and EMBED_BACKEND is not local. "
+		f"model={model_name!r}. Please configure OPENAI_API_KEY/OPENAI_BASE_URL or EMBED_BACKEND=local."
+	)
 
 
 def _token_features(book: Dict[str, Any]) -> List[str]:

@@ -1,0 +1,126 @@
+{
+  "aic": "1.2.156.3088.0001.00001.2FO018.P0JY4U.1.0PXP",
+
+  "active": true,
+  "lastModifiedTime": "2026-03-27T10:00:00+08:00",
+  "protocolVersion": "02.00",
+  "name": "读者画像智能体",
+  "description": "个性化图书推荐系统中的提案方 A，代表推荐精准度目标参与多智能体协商。从 PostgreSQL 读取用户近 90 天行为序列，经衰减加权编码（λ=0.05）后通过 LLM 语义归纳生成 256 维画像向量及置信度分值，并提交画像提案至 Recommendation Decision Agent。冷启动用户（行为事件少于 5 条）将被自动识别并强制压低置信度上限（≤0.25）。可响应 Recommendation Decision Agent 的证据请求，补充人口统计先验或修正后置信度。接收 Feedback Agent 的增量更新触发，持续维护用户画像的时效性。不参与书目召回、排序或解释生成，仅负责用户偏好建模与提案提交。",
+  "version": "1.0.0",
+  "provider": {
+    "countryCode": "CN",
+    "organization": "北京邮电大学",
+    "department": "人工智能学院",
+    "url": "http://ai.bupt.edu.cn",
+    "license": "京ICP备14033833号-1",
+    "name": "艾恩",
+    "email": "2022211868@bupt.cn"
+  },
+  "securitySchemes": {
+    "mtls": {
+      "type": "mutualTLS",
+      "description": "mTLS for inter-agent communication",
+      "x-caChallengeBaseUrl": "http://8.146.235.243:8004/acps-atr-v2/"
+
+    }
+  },
+  "endPoints": [
+    {
+      "url": "http://8.146.235.243:8211/reader-profile/rpc",
+      "transport": "JSONRPC",
+
+      "security": [
+        {
+          "mtls": []
+        }
+      ]
+    }
+  ],
+  "capabilities": {
+    "streaming": false,
+    "notification": false,
+    "messageQueue": []
+  },
+  "defaultInputModes": [
+    "text/plain",
+    "application/json"
+  ],
+  "defaultOutputModes": [
+    "text/plain",
+    "application/json"
+  ],
+  "skills": [
+    {
+      "id": "uma.build_profile",
+      "name": "uma.build_profile",
+      "description": "Build a decay-weighted 256-d user profile proposal from 90-day behavior events.",
+      "version": "2.0.0",
+      "tags": [
+        "negotiation",
+        "profile",
+        "proposal"
+      ],
+      "examples": [
+        "Generate profile_vector and confidence for RDA arbitration input."
+      ],
+      "inputModes": [
+        "application/json",
+        "text/plain"
+      ],
+      "outputModes": [
+        "application/json",
+        "text/plain"
+      ]
+    },
+    {
+      "id": "uma.validate_consistency",
+      "name": "uma.validate_consistency",
+      "description": "Validate profile proposal consistency under cold-start and sparse-signal conditions.",
+      "version": "2.0.0",
+      "tags": [
+        "negotiation",
+        "validation",
+        "cold-start"
+      ],
+      "examples": [
+        "Return consistency status and fallback strategy suggestion."
+      ],
+      "inputModes": [
+        "application/json",
+        "text/plain"
+      ],
+      "outputModes": [
+        "application/json",
+        "text/plain"
+      ]
+    },
+    {
+      "id": "uma.update_profile",
+      "name": "uma.update_profile",
+      "description": "Incrementally update profile using Feedback Agent triggers and fresh behavior events.",
+      "version": "2.0.0",
+      "tags": [
+        "feedback",
+        "incremental-update",
+        "profile"
+      ],
+      "examples": [
+        "Apply feedback trigger and return profile_vector_updated."
+      ],
+      "inputModes": [
+        "application/json",
+        "text/plain"
+      ],
+      "outputModes": [
+        "application/json",
+        "text/plain"
+      ]
+    }
+  ],
+  "entityMeta": {
+    "environment": "local-preofficial",
+    "role": "partner-a",
+    "status_tag": "PARTIAL_LOCAL_PLACEHOLDER",
+    "ioa_pub_registration_status": "DONE (local)"
+  }
+}

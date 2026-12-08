@@ -1,0 +1,30 @@
+{
+  "bandit:low_conf_high_div:6217e69f78": {
+    "trials": 95.0,
+    "avg_reward": -0.6652631578947356
+  },
+  "bandit:high_conf_low_div:6217e69f78": {
+    "trials": 2.0,
+    "avg_reward": 1.0
+  },
+  "bandit:low_conf_high_div:42dc7e4f3f": {
+    "trials": 2870.0,
+    "avg_reward": 0.15237275702502115
+  },
+  "bandit:high_conf_high_div:42dc7e4f3f": {
+    "trials": 2117.0,
+    "avg_reward": 0.14720456461042888
+  },
+  "bandit:high_conf_low_div:42dc7e4f3f": {
+    "trials": 3903.0,
+    "avg_reward": 0.10711442503828564
+  },
+  "bandit:low_conf_low_div:42dc7e4f3f": {
+    "trials": 2221.0,
+    "avg_reward": 0.17060732067481987
+  },
+  "bandit:high_conf_high_div:6217e69f78": {
+    "trials": 517.0,
+    "avg_reward": 1.0
+  }
+}

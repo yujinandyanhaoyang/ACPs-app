@@ -1,0 +1,30 @@
+[server]
+host = "0.0.0.0"
+port = 8212
+
+[server.mtls]
+tls_enabled = true
+verify_client = true
+cert_file = "certs/1.2.156.3088.0001.00001.KVDS1R.9ABQ25.1.01ST.pem"
+key_file = "certs/1.2.156.3088.0001.00001.KVDS1R.9ABQ25.1.01ST.key"
+ca_file = "certs/trust-bundle.pem"
+# Backward-compatible keys used by current runtime parser.
+cert = "certs/1.2.156.3088.0001.00001.KVDS1R.9ABQ25.1.01ST.pem"
+key  = "certs/1.2.156.3088.0001.00001.KVDS1R.9ABQ25.1.01ST.key"
+ca   = "certs/trust-bundle.pem"
+
+[concurrency]
+max_concurrent_tasks = 10
+
+[log]
+level = "INFO"
+
+[llm]
+model = "MiniMax-M2.5"
+temperature = 0.2
+max_tokens = 1024
+
+[model]
+ENCODER_MODEL = "all-MiniLM-L6-v2"
+PROJ_MATRIX_PATH = "proj_matrix.npy"
+MISMATCH_THRESHOLD = 0.4

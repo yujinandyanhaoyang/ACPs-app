@@ -3,6 +3,7 @@ import sys
 import uuid
 import pathlib
 import importlib
+import re
 import pytest
 from fastapi.testclient import TestClient
 from datetime import datetime, timezone
@@ -29,7 +30,6 @@ china_hotel = _optional_import("china_hotel.china_hotel")
 china_transport = _optional_import("china_transport.china_transport")
 reader_profile_agent = _optional_import("agents.reader_profile_agent.profile_agent")
 book_content_agent = _optional_import("agents.book_content_agent.book_content_agent")
-rec_ranking_agent = _optional_import("agents.rec_ranking_agent.rec_ranking_agent")
 reading_concierge = _optional_import("reading_concierge.reading_concierge")
 
 from acps_aip.aip_base_model import Message, TextDataItem, TaskCommand
@@ -103,6 +103,11 @@ def patch_openai(monkeypatch):
         "_resolve_dashscope_embeddings",
         fake_dashscope_embeddings,
     )
+    monkeypatch.setattr(
+        model_backends_module,
+        "_resolve_sentence_transformer",
+        lambda _model_name: None,
+    )
 
 
 @pytest.fixture(scope="session")
@@ -152,13 +157,6 @@ def client_book_content():
     if not book_content_agent:
         pytest.skip("book_content_agent module unavailable in this workspace")
     return TestClient(book_content_agent.app)
-
-
-@pytest.fixture(scope="session")
-def client_rec_ranking():
-    if not rec_ranking_agent:
-        pytest.skip("rec_ranking_agent module unavailable in this workspace")
-    return TestClient(rec_ranking_agent.app)
 
 
 @pytest.fixture(scope="session")
@@ -232,9 +230,15 @@ def patch_embeddings_384d(monkeypatch):
             "generate_text_embeddings_async",
             _fake_generate_text_embeddings_async,
         )
-    if rec_ranking_agent is not None:
-        monkeypatch.setattr(
-            rec_ranking_agent,
-            "generate_text_embeddings_async",
-            _fake_generate_text_embeddings_async,
-        )
+
+
+def pytest_collection_modifyitems(items):
+    def _sort_key(item):
+        filename = pathlib.Path(str(getattr(item, "fspath", ""))).name
+        if filename == "test_uat_e2e.py":
+            match = re.search(r"test_scenario_(\d{2})_", item.name)
+            if match:
+                return (0, int(match.group(1)), item.name)
+        return (1, item.nodeid)
+
+    items.sort(key=_sort_key)
